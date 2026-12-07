@@ -492,6 +492,9 @@ ATen within operator tolerances. Set `TORCH_DISABLE_NATIVE_JIT=1` before import 
 skip DSL JIT registration; native Python overrides are unaffected. The flag
 accepts numeric `0`/`1`.
 
+When embedded, pointwise AOT serves eligible FP32/BF16 arithmetic and transpose
+copies, and FP32 RNG, on SM10.x without the CuTeDSL runtime. Scalar math matches JIT.
+
 DSL, operation and dispatch-key controls affect JIT overrides only. Operation
 symbols match exact entries from `get_dsl_operations`: `add.Tensor`, `add_.Tensor`
 and `add.out` are separate variants. `disabled()` also masks all optional native
