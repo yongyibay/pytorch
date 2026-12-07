@@ -1,3 +1,4 @@
+import contextlib
 import math
 from collections.abc import Callable, Sequence
 from itertools import chain, groupby
@@ -32,6 +33,9 @@ class AllGatherResult(NamedTuple):
     # 1D flattened version of `param_all_gather_input_numels` saved to avoid
     # CPU overhead from recomputing
     all_gather_input_split_sizes: list[int]
+    # Kept alive until the all-gather finishes, as a parameter-major all-gather
+    # reads it out of place
+    all_gather_input: torch.Tensor | None = None
 
 
 lib = torch.library.Library("fsdp", "FRAGMENT")
@@ -362,6 +366,7 @@ def foreach_all_gather(
     all_gather_stream: torch.Stream,
     device: torch.device,
     all_gather_comm: AllGather,
+    parameter_major_output: torch.Tensor | None = None,
 ) -> AllGatherResult | None:
     world_size, rank = group.size(), group.rank()
     device_handle = _get_device_handle(device.type)
@@ -380,25 +385,55 @@ def foreach_all_gather(
             all_gather_inputs = [*chain.from_iterable(param_all_gather_inputs)]
         inp_split_sizes = [t.numel() for t in all_gather_inputs]
         all_gather_input_numel = sum(inp_split_sizes)
-        all_gather_output = all_gather_comm.allocate(
-            (all_gather_input_numel * world_size,), dtype=dtype, device=device
-        )
-        all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
-            all_gather_inputs,
-            all_gather_output,
-            inp_split_sizes,
-            all_gather_input_numel,
-            rank,
-        )
+        if parameter_major_output is None:
+            all_gather_output = all_gather_comm.allocate(
+                (all_gather_input_numel * world_size,), dtype=dtype, device=device
+            )
+            all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
+                all_gather_inputs,
+                all_gather_output,
+                inp_split_sizes,
+                all_gather_input_numel,
+                rank,
+            )
+        else:
+            if parameter_major_output.numel() != all_gather_input_numel * world_size:
+                raise AssertionError(
+                    f"Expected {all_gather_input_numel * world_size} elements in the "
+                    f"parameter-major output, got {parameter_major_output.numel()}"
+                )
+            # Rank r's shards are not contiguous in a parameter-major output
+            all_gather_output = parameter_major_output
+            all_gather_input = torch.cat(all_gather_inputs)
         del param_all_gather_inputs
     all_gather_stream.wait_stream(all_gather_copy_in_stream)
+    if parameter_major_output is not None:
+        # The collective writes the unsharded parameters, which the current stream
+        # allocated and last read
+        all_gather_stream.wait_stream(device_handle.current_stream())
     with device_handle.stream(all_gather_stream):
-        all_gather_work = all_gather_comm(
-            output_tensor=all_gather_output,
-            input_tensor=all_gather_input,
-            group=group,
-            async_op=async_op,
-        )
+        if parameter_major_output is None:
+            all_gather_work = all_gather_comm(
+                output_tensor=all_gather_output,
+                input_tensor=all_gather_input,
+                group=group,
+                async_op=async_op,
+            )
+        else:
+            # Keep the version counter that autograd checks on the unsharded
+            # parameters viewing the output
+            with (
+                torch.autograd._unsafe_preserve_version_counter(all_gather_output)
+                if not all_gather_output.is_inference()
+                else contextlib.nullcontext()
+            ):
+                all_gather_work = all_gather_comm(
+                    output_tensor=all_gather_output,
+                    input_tensor=all_gather_input,
+                    group=group,
+                    async_op=async_op,
+                    input_split_sizes=inp_split_sizes,
+                )
         all_gather_event = all_gather_stream.record_event()
         return AllGatherResult(
             all_gather_output,
@@ -407,6 +442,7 @@ def foreach_all_gather(
             param_all_gather_input_dtypes,
             param_all_gather_input_numels,
             inp_split_sizes,
+            all_gather_input,
         )
 
 

@@ -155,8 +155,23 @@ class Comm(ABC):
 
 class AllGather(Comm):
     """
-    Interface for all_gather comm primitive
+    Interface for all_gather comm primitive.
+
+    By default the output is rank-major: rank ``r``'s all-gather inputs, back to
+    back, fill the ``r``-th of ``group.size()`` equal chunks, and FSDP gathers in
+    place and copies each parameter out of the output.
+
+    A comm that sets ``writes_parameter_major_output`` instead writes, for each
+    input in order, its shards from rank 0 to the last rank, back to back. For a
+    group whose parameters are all ``Shard(0)`` without all-gather extensions and
+    share one all-gather dtype, FSDP calls ``allocate`` once, and the unsharded
+    parameters view that output, which stays the comm's memory: FSDP passes it,
+    with ``input_split_sizes``, to every all-gather of the group, gathering out
+    of place, and calls ``release_output`` on reshard. Other groups use the
+    rank-major call. One such comm instance serves one group.
     """
+
+    writes_parameter_major_output: bool = False
 
     @abstractmethod
     def __call__(
@@ -165,7 +180,16 @@ class AllGather(Comm):
         input_tensor: torch.Tensor,
         group: dist.ProcessGroup,
         async_op: bool = False,
+        *,
+        input_split_sizes: list[int] | None = None,
     ) -> dist.Work | None: ...
+
+    def release_output(self, output_tensor: torch.Tensor) -> None:
+        """
+        For a parameter-major output: FSDP no longer reads ``output_tensor`` once
+        the current stream reaches this call, so the comm may reuse its memory
+        after that point until the group's next all-gather into it.
+        """
 
 
 class AllReduce(Comm):

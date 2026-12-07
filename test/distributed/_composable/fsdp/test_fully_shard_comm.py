@@ -4272,5 +4272,163 @@ class TestFullyShardReduceOpWorldSize1(FSDPTestContinuous):
         self.assertEqual(all_reduce_op, ReduceOp.SUM)
 
 
+class _GroupedPerParameterAllGather(AllGather):
+    """Gathers each input with its own all_gather_into_tensor, coalesced into one
+    group, into its slice of the output, which makes the output parameter-major."""
+
+    writes_parameter_major_output = True
+
+    def __init__(self) -> None:
+        self.num_parameter_major_calls = 0
+        self.num_releases = 0
+
+    def allocate(self, size, *, dtype, device):
+        return torch.empty(*size, dtype=dtype, device=device)
+
+    def __call__(
+        self,
+        output_tensor,
+        input_tensor,
+        group,
+        async_op=False,
+        *,
+        input_split_sizes=None,
+    ):
+        if input_split_sizes is None:
+            return dist.all_gather_into_tensor(
+                output_tensor, input_tensor, group=group, async_op=async_op
+            )
+        self.num_parameter_major_calls += 1
+        world_size = group.size()
+        outputs = torch.split(
+            output_tensor, [n * world_size for n in input_split_sizes]
+        )
+        inputs = torch.split(input_tensor, input_split_sizes)
+        work = group.allgather_into_tensor_coalesced(list(outputs), list(inputs))
+        if async_op:
+            return work
+        work.wait()
+        return None
+
+    def release_output(self, output_tensor):
+        self.num_releases += 1
+
+
+class TestFullyShardParameterMajorAllGather(FSDPTestContinuous):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def _models(self, shard_dim: int, mp_policy=None, reshard_after_forward=True):
+        torch.manual_seed(42)
+        dim = 13  # uneven across 2 ranks
+        ref_model = nn.Sequential(
+            *[
+                nn.Sequential(nn.Linear(dim, dim), nn.LayerNorm(dim), nn.ReLU())
+                for _ in range(3)
+            ],
+            nn.Linear(dim, 5),
+        ).to(device)
+        model = copy.deepcopy(ref_model)
+        kwargs: dict[str, Any] = {
+            "shard_placement_fn": lambda p: Shard(shard_dim if p.ndim > 1 else 0),
+            "reshard_after_forward": reshard_after_forward,
+        }
+        if mp_policy is not None:
+            kwargs["mp_policy"] = mp_policy
+        for m in (ref_model, model):
+            for block in list(m)[:3]:
+                fully_shard(block, **kwargs)
+            fully_shard(m, **kwargs)
+        return ref_model, model, dim
+
+    def _set_comms(self, model) -> list[_GroupedPerParameterAllGather]:
+        comms = [_GroupedPerParameterAllGather() for _ in range(4)]
+        for module, comm in zip([*list(model)[:3], model], comms):
+            module.set_custom_all_gather(comm)
+        return comms
+
+    def _assert_parity(self, ref_model, model, dim, num_iters=3, unshard_async=False):
+        ref_optim = torch.optim.SGD(ref_model.parameters(), lr=1e-2)
+        optim = torch.optim.SGD(model.parameters(), lr=1e-2)
+        torch.manual_seed(42 + self.rank)
+        for _ in range(num_iters):
+            inp = torch.randn(4, dim, device=device)
+            losses = []
+            for m, o in ((ref_model, ref_optim), (model, optim)):
+                if unshard_async and m is model:
+                    m.unshard(async_op=True)
+                loss = m(inp).float().pow(2).sum()
+                loss.backward()
+                o.step()
+                o.zero_grad()
+                losses.append(loss.detach())
+            self.assertEqual(losses[0], losses[1], atol=0, rtol=0)
+        for ref_param, param in zip(ref_model.parameters(), model.parameters()):
+            self.assertEqual(
+                ref_param.full_tensor(), param.full_tensor(), atol=0, rtol=0
+            )
+
+    @skip_if_lt_x_gpu(2)
+    @parametrize("shard_dim", [0, 1])
+    @parametrize("reshard_after_forward", [True, False])
+    @parametrize("mixed_precision", [False, True])
+    def test_parity(self, shard_dim, reshard_after_forward, mixed_precision):
+        mp_policy = (
+            MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
+            if mixed_precision
+            else None
+        )
+        ref_model, model, dim = self._models(
+            shard_dim, mp_policy, reshard_after_forward
+        )
+        comms = self._set_comms(model)
+        self._assert_parity(ref_model, model, dim)
+        for module in [*list(model)[:3], model]:
+            group = fully_shard.state(module)._fsdp_param_group
+            output = group._parameter_major_output
+            if shard_dim == 1:
+                # Shard(1) weights make the whole group use the rank-major all-gather
+                self.assertIsNone(output)
+                continue
+            for fsdp_param in group.fsdp_params:
+                self.assertEqual(
+                    fsdp_param.unsharded_param.untyped_storage().data_ptr(),
+                    output.untyped_storage().data_ptr(),
+                )
+        num_calls = [c.num_parameter_major_calls for c in comms]
+        num_releases = [c.num_releases for c in comms]
+        if shard_dim == 1:
+            self.assertEqual(num_calls + num_releases, [0] * 8)
+        else:
+            self.assertTrue(all(n > 0 for n in num_calls + num_releases))
+
+    @skip_if_lt_x_gpu(2)
+    def test_explicit_async_unshard(self):
+        ref_model, model, dim = self._models(shard_dim=0)
+        self._set_comms(model)
+        self._assert_parity(ref_model, model, dim, unshard_async=True)
+
+    @skip_if_lt_x_gpu(2)
+    def test_activation_checkpointing(self):
+        ref_model, model, dim = self._models(shard_dim=0)
+        for m in (ref_model, model):
+            for block in list(m)[:3]:
+                checkpoint(block)
+        self._set_comms(model)
+        self._assert_parity(ref_model, model, dim)
+
+    @skip_if_lt_x_gpu(2)
+    def test_replacing_comm_after_unshard_raises(self):
+        _, model, dim = self._models(shard_dim=0)
+        model.set_custom_all_gather(_GroupedPerParameterAllGather())
+        model(torch.randn(4, dim, device=device)).sum().backward()
+        with self.assertRaisesRegex(RuntimeError, "cannot be replaced"):
+            model.set_custom_all_gather(_GroupedPerParameterAllGather())
+
+
+instantiate_parametrized_tests(TestFullyShardParameterMajorAllGather)
+
+
 if __name__ == "__main__":
     run_tests()
